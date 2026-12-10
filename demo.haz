@@ -1,0 +1,20 @@
+; demo.haz：综合版演示
+import: ['log 'env]
+
+summarize: (func [bodies]
+  sizes: (core.map bodies core.len)
+  total: (core.reduce sizes 0 +)
+  [count: (core.len bodies) total: total])
+
+loop: (func [n acc]
+  (core.if (= n 0)
+    {acc}
+    {(loop (- n 1) (+ acc n))}))
+
+main: (proc []
+  vars: (! [home: ['env/get "HOME"] shell: ['env/get "SHELL"]])
+  stats: (summarize ["ab" "cde" "你好"])
+  sum: (loop 1000000 0)
+  (! ['log/info "统计" stats])
+  (! ['log/info "求和" sum])
+  [vars: vars stats: stats sum: sum])
