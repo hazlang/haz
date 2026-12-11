@@ -1,4 +1,4 @@
-// Package haz 是 Haz v0.3 的参考解释器（综合版）。
+// Package haz 是 Haz v0.3.1 的参考解释器（综合版）。
 //
 // 用法：
 //
@@ -116,6 +116,23 @@ func (t *Table) Keys() []string {
 }
 
 func (t *Table) Seq() []Value { return append([]Value(nil), t.seq...) }
+
+// NewList 构造只有序列部分的表。每个元素先经 FromGo 转换和校验；
+// 遇到 nil 或无效值时 panic（这属于宿主代码的编程错误）。（v0.3.1 新增）
+func NewList(items ...any) *Table {
+	seq := make([]Value, len(items))
+	for i, x := range items {
+		v, err := FromGo(x)
+		if err != nil {
+			panic(fmt.Sprintf("haz.NewList：第 %d 项：%v", i, err))
+		}
+		if v == nil {
+			panic(fmt.Sprintf("haz.NewList：第 %d 项是 nil（序列不能含 nil）", i))
+		}
+		seq[i] = v
+	}
+	return &Table{seq: seq, named: map[string]Value{}}
+}
 
 // FromGo 把宿主值转换为 Haz 值，并统一校验（NaN/Inf、未规范化的数、非法 UTF-8、序列中的 nil）。
 func FromGo(x any) (Value, error) {
@@ -381,6 +398,10 @@ const (
 	StatusNotStarted = "not-started"
 	StatusUnknown    = "unknown"
 )
+
+// Halt 由宿主操作以 panic(haz.Halt{Code: n}) 抛出，表示程序请求立即正常结束。
+// 这次写操作记为 done；整个执行中止，Run 返回的 Result.Halt 不为 nil。（v0.3.1 新增）
+type Halt struct{ Code int }
 
 // ───────────────────────── 3. 词法 ─────────────────────────
 
@@ -833,24 +854,47 @@ func parseModule(src string) ([]item, map[string]bool) {
 		}
 		seen[k] = true
 		x := p.expr()
-		if k == "import" {
-			v, ok := staticValue(x)
-			tb, isT := v.(*Table)
-			if !ok || !isT || len(tb.named) > 0 {
-				panic(lerr(t.line, "import: 必须是 symbol 序列，如 ['http 'db]"))
-			}
-			for _, e := range tb.seq {
-				s, ok := e.(Symbol)
-				if !ok || strings.Contains(string(s), "/") {
-					panic(lerr(t.line, "import: 中只能是命名空间 symbol，如 'db"))
-				}
-				imports[string(s)] = true
-			}
+		if k == "import" { // v0.3.1：交给 parseImport
+			parseImport(x, t.line, imports)
 			continue
 		}
 		defs = append(defs, item{key: k, x: x, line: t.line})
 	}
 	return defs, imports
+}
+
+// parseImport 解析 import:。位置项声明效应命名空间；命名项引入代码模块（第 4 步实现）。
+// （v0.3.1 新增）
+func parseImport(x node, line int, imports map[string]bool) {
+	tb, ok := x.(*nTable)
+	if !ok {
+		panic(lerr(line, "import: 必须是表，如 ['fs 'io]"))
+	}
+	for _, it := range tb.items {
+		var v Value
+		lit, isLit := it.x.(*nLit)
+		if isLit {
+			v = lit.v
+		}
+		if it.key == "" {
+			s, ok := v.(Symbol)
+			if !isLit || !ok || strings.Contains(string(s), "/") {
+				panic(lerr(it.line, "import 位置项必须是不带 / 的 symbol，如 'fs"))
+			}
+			imports[string(s)] = true
+			continue
+		}
+		checkName(it.key, it.line)
+		switch s := v.(type) {
+		case string:
+			panic(lerr(it.line, "多文件模块尚未实现（第 4 步）：%s", it.key))
+		case Symbol:
+			if strings.HasPrefix(string(s), "std/") && len(s) > len("std/") {
+				panic(lerr(it.line, "多文件模块尚未实现（第 4 步）：%s", it.key))
+			}
+		}
+		panic(lerr(it.line, "import 命名项 %s 的值必须是路径字符串或 'std/…", it.key))
+	}
 }
 
 // ───────────────────────── 5. 加载期检查 ─────────────────────────
@@ -1284,7 +1328,10 @@ func (p *path) String() string {
 	return strings.Join(segs, "/")
 }
 
-type hazFail struct{ At, Msg string }
+type hazFail struct {
+	At, Msg string
+	halt    *Halt // v0.3.1：非 nil 表示由 Halt 引起的正常中止
+}
 
 func (e *hazFail) Error() string {
 	if e.At == "" {
@@ -1597,6 +1644,7 @@ func (c *ectx) procBody(f *Func, args []Value, named map[string]Value) (Value, *
 }
 
 // procPhase 按依赖图并发求值 proc 的命名项；任一失败即取消其余并中止。
+// （Halt 也走这条路径：hazFail 指针原样传出，halt 信息不会丢失。）
 func (c *ectx) procPhase(b *body, fr *frame) {
 	ph := &phase{b: b}
 	n := len(b.binds)
@@ -1733,6 +1781,14 @@ func (c *ectx) request(name string, args []Value, named map[string]Value) Value 
 	}
 	res, pv, err := callHost(c.ctx, op, c.table(args, named))
 	if pv != nil {
+		// v0.3.1：Halt 是正常中止，不是崩溃
+		if h, ok := pv.(Halt); ok {
+			c.rs.recordOp(name, at, op.effect, true)
+			if write {
+				c.rs.recordWrite(name, at, StatusDone, "")
+			}
+			panic(&hazFail{At: at, Msg: fmt.Sprintf("%s：程序请求以 %d 退出", name, h.Code), halt: &h})
+		}
 		c.rs.recordOp(name, at, op.effect, false)
 		if write {
 			c.rs.recordWrite(name, at, StatusUnknown, fmt.Sprint(pv))
@@ -1876,6 +1932,7 @@ type Result struct {
 	Value  Value
 	Err    error
 	At     string // 失败发生处的结构路径
+	Halt   *Halt  // v0.3.1：非 nil 表示程序通过 Halt 请求退出（此时 OK 为 false）
 	Writes []WriteRecord
 	Ops    []OpRecord
 }
@@ -1956,7 +2013,7 @@ func (m *Module) Run(entry string, opt Options, args ...any) *Result {
 	c := &ectx{rs: rs, ctx: ctx}
 	var v Value
 	if hf := guard(func() { v = c.invoke(f, hargs, nil) }); hf != nil {
-		r.Err, r.At = hf, hf.At
+		r.Err, r.At, r.Halt = hf, hf.At, hf.halt // v0.3.1：带出 Halt
 		return finish()
 	}
 	r.OK, r.Value = true, v
