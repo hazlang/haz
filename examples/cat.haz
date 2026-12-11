@@ -1,0 +1,18 @@
+; cat.haz：打印一个文件；没给参数时打印用法并以 2 退出
+import: ['io 'fs 'sys]
+
+usage: (proc []
+  (! ['io/print "用法: haz run examples/cat.haz <文件>"])
+  (! ['sys/exit 2]))
+
+show: (proc [path]
+  r: (! ['fs/read path])
+  (! (core.if r.ok
+       {['io/print r.value end: ""]}
+       {['io/print "读取失败:" r.error]}))
+  (core.if r.ok {0} {1}))
+
+main: (proc [args]
+  (! (core.if (= (core.len args) 0)
+       {[usage]}
+       {[show args.0]})))
