@@ -1,93 +1,160 @@
-// 用法：go run ./cmd/haz [-grant ops] [-entry name] program.haz [参数…]
-// 参数能按 Haz 字面量解析的就按字面量（42、[1 2]、'x），否则当作字符串。
-
+// Command haz 是 Haz 语言的命令行工具。
 package main
 
 import (
-	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
-	"os/signal"
 	"strings"
 
-	"hazdemo/haz"
+	"hazdemo/internal/haz"
+	"hazdemo/internal/std"
 )
 
-func main() {
-	grant := flag.String("grant", "", "授予的操作，逗号分隔，如 http/*,db/save；留空则授予 import: 中的全部命名空间")
-	entry := flag.String("entry", "main", "入口名")
-	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "用法：haz [-grant ops] [-entry name] program.haz [参数…]")
-		flag.PrintDefaults()
+const version = "0.3.1"
+
+const usageText = `用法：
+  haz run   [-grant 列表] [-entry 入口] [-trace] 程序.haz [参数…]
+  haz check 程序.haz…
+  haz version
+
+退出码：
+  0    正常结束（main 返回非整数值时也是 0）
+  n    main 返回整数 n（0～255），或执行了 (! ['sys/exit n])
+  1    执行失败，或 main 返回 false、超出 0～255 的整数
+  2    用法错误、文件读取失败、加载检查失败
+`
+
+func main() { os.Exit(run(os.Args[1:], os.Stderr)) }
+
+func run(args []string, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stderr, usageText)
+		return 2
 	}
-	flag.Parse()
-	if flag.NArg() < 1 {
-		flag.Usage()
-		os.Exit(2)
+	switch args[0] {
+	case "run":
+		return cmdRun(args[1:], stderr)
+	case "check":
+		return cmdCheck(args[1:], stderr)
+	case "version", "-version", "--version":
+		fmt.Println("haz", version)
+		return 0
+	case "help", "-h", "-help", "--help":
+		fmt.Print(usageText)
+		return 0
+	}
+	fmt.Fprintf(stderr, "haz: 未知子命令 %q\n\n%s", args[0], usageText)
+	return 2
+}
+
+func cmdRun(args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("haz run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	grant := fs.String("grant", "", "授权的操作，逗号分隔，如 fs/read,io/*；默认授予 import: 中声明的全部命名空间")
+	entry := fs.String("entry", "main", "入口 proc 的名字")
+	trace := fs.Bool("trace", false, "结束后把写操作记录打印到标准错误")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() < 1 {
+		fmt.Fprintf(stderr, "haz run: 缺少程序文件\n\n%s", usageText)
+		return 2
+	}
+	// 文件名之后的内容全部原样交给程序，即使看起来像选项。
+	file, progArgs := fs.Arg(0), fs.Args()[1:]
+
+	std.Install(progArgs)
+	m, ok := load(file, stderr)
+	if !ok {
+		return 2
 	}
 
-	// 示例宿主操作；嵌入使用时替换成自己的注册。必须在 Load 之前注册。
-	haz.Register("log/info", haz.Write, func(ctx context.Context, a *haz.Table) (any, error) {
-		parts := make([]string, a.Len())
-		for i := range parts {
-			if s, ok := a.At(i).(string); ok {
-				parts[i] = s
-			} else {
-				parts[i] = haz.Show(a.At(i))
-			}
-		}
-		fmt.Fprintln(os.Stderr, strings.Join(parts, " "))
-		return nil, nil
-	})
-	haz.Register("env/get", haz.Read, func(ctx context.Context, a *haz.Table) (any, error) {
-		name, ok := a.At(0).(string)
-		if !ok {
-			return nil, fmt.Errorf("env/get 需要 string")
-		}
-		v, found := os.LookupEnv(name)
-		if !found {
-			return nil, fmt.Errorf("环境变量 %s 未设置", name)
-		}
-		return v, nil
-	}).Parallel()
+	// progArgs 以 []string 传入，由 FromGo 转成字符串序列并校验 UTF-8。
+	r := m.Run(*entry, haz.Options{Grant: parseGrant(*grant)}, progArgs)
 
-	src, err := os.ReadFile(flag.Arg(0))
+	if *trace {
+		for _, w := range r.Writes {
+			fmt.Fprintf(stderr, "write %-12s %-12s at %s %s\n", w.Op, w.Status, w.At, w.Error)
+		}
+	}
+	if r.Halt != nil {
+		return r.Halt.Code
+	}
+	if !r.OK {
+		fmt.Fprintf(stderr, "haz: 执行失败：%v\n", r.Err) // Err 已带结构路径
+		return 1
+	}
+	return exitCodeOf(r.Value)
+}
+
+func cmdCheck(args []string, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintf(stderr, "haz check: 缺少程序文件\n\n%s", usageText)
+		return 2
+	}
+	std.Install(nil)
+	bad := 0
+	for _, f := range args {
+		if _, ok := load(f, stderr); ok {
+			fmt.Printf("%s: ok\n", f)
+		} else {
+			bad++
+		}
+	}
+	if bad > 0 {
+		return 2
+	}
+	return 0
+}
+
+func load(file string, stderr io.Writer) (*haz.Module, bool) {
+	src, err := os.ReadFile(file)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "haz:", err)
-		os.Exit(2)
+		fmt.Fprintf(stderr, "haz: %v\n", err)
+		return nil, false
 	}
 	m, err := haz.Load(string(src))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "haz: 加载失败：", err)
-		os.Exit(2)
+		fmt.Fprintf(stderr, "%s: %v\n", file, err)
+		return nil, false
 	}
+	return m, true
+}
 
-	var grants []string
-	if *grant == "" {
-		for _, ns := range m.Imports() {
-			grants = append(grants, ns+"/*")
-		}
-	} else {
-		for _, g := range strings.Split(*grant, ",") {
-			grants = append(grants, strings.TrimSpace(g))
-		}
+// parseGrant：不写 -grant 时授予 "*"。Load 已经保证程序只能使用 import:
+// 里声明过的命名空间，所以 "*" 的实际效果就是"授予 import: 声明的全部"。
+// 写了 -grant 就只授予列出的部分，只能收紧，不能放宽。
+func parseGrant(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return []string{"*"}
 	}
-
-	var args []any
-	for _, s := range flag.Args()[1:] {
-		if v, err := haz.ParseValue(s); err == nil {
-			args = append(args, v)
-		} else {
-			args = append(args, s)
+	var out []string
+	for _, g := range strings.Split(s, ",") {
+		if g = strings.TrimSpace(g); g != "" {
+			out = append(out, g)
 		}
 	}
+	return out
+}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-	r := m.Run(*entry, haz.Options{Grant: grants, Ctx: ctx}, args...)
-	fmt.Println(haz.Show(r.Table()))
-	if !r.OK {
-		os.Exit(1)
+// exitCodeOf 根据 main 的返回值决定退出码。
+func exitCodeOf(v haz.Value) int {
+	switch x := v.(type) {
+	case bool:
+		if !x {
+			return 1
+		}
+	case int64:
+		if x >= 0 && x <= 255 {
+			return int(x)
+		}
+		return 1
 	}
+	return 0
 }
